@@ -137,12 +137,40 @@ pub struct Settings {
     pub plugins: crate::plugins::PluginSettings,
     /// How builds are checked and when refining stops (`[build]`).
     pub build: BuildSettings,
+    /// Size and resource limits (`[limits]`). Absent until explicitly set.
+    #[serde(default, skip_serializing_if = "LimitSettings::is_default")]
+    pub limits: LimitSettings,
     /// Why config.toml, though there, wasn't loaded (in plain words): it couldn't be read, or
     /// couldn't be used and couldn't be set aside. These settings are then defaults standing in
     /// for the person's, and [`Settings::save_to`] refuses to write them over that file. Never
     /// saved, so code that rebuilds settings from their saved form carries it over.
     #[serde(skip)]
     pub not_loaded: Option<String>,
+}
+
+/// Size and resource limits (`[limits]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LimitSettings {
+    /// Largest target file read into memory, in bytes. Omitted, `0` or `u64::MAX` uses the
+    /// default (`MAX_TARGET_BYTES`, 2 GiB).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_target_bytes: Option<u64>,
+}
+
+impl LimitSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Effective byte cap for reading a target: omitted, `0` and `u64::MAX` use
+    /// [`crate::target::MAX_TARGET_BYTES`].
+    pub fn max_target_bytes(&self) -> u64 {
+        match self.max_target_bytes {
+            None | Some(0 | u64::MAX) => crate::target::MAX_TARGET_BYTES,
+            Some(bytes) => bytes,
+        }
+    }
 }
 
 /// How builds are checked and when refining stops.
@@ -265,6 +293,7 @@ impl Default for Settings {
             assets: AssetSettings::default(),
             plugins: crate::plugins::PluginSettings::default(),
             build: BuildSettings::default(),
+            limits: LimitSettings::default(),
             not_loaded: None,
         }
     }
@@ -388,6 +417,11 @@ pub fn config_dir() -> PathBuf {
 }
 
 impl Settings {
+    /// Effective byte cap for reading a target ([`LimitSettings::max_target_bytes`]).
+    pub fn max_target_bytes(&self) -> u64 {
+        self.limits.max_target_bytes()
+    }
+
     /// The folder new projects go in.
     pub fn projects_dir(&self) -> PathBuf {
         self.projects_dir.clone().unwrap_or_else(crate::workspace::default_projects_dir)
@@ -1407,5 +1441,50 @@ default = "Claude Code"
         std::fs::write(&target, "language = \"fr\"\n").unwrap();
         let s = Settings::load_from(&path);
         assert_eq!((s.language.as_str(), s.not_loaded), ("fr", None));
+    }
+
+    #[test]
+    fn limits_max_target_bytes_defaults_and_round_trips() {
+        let two_gib = crate::target::MAX_TARGET_BYTES;
+        assert_eq!(two_gib, 2 * 1024 * 1024 * 1024);
+
+        // Omitted, 0, and u64::MAX all resolve to the 2 GiB default.
+        assert_eq!(Settings::default().max_target_bytes(), two_gib);
+        assert_eq!(LimitSettings { max_target_bytes: None }.max_target_bytes(), two_gib);
+        assert_eq!(LimitSettings { max_target_bytes: Some(0) }.max_target_bytes(), two_gib);
+        assert_eq!(LimitSettings { max_target_bytes: Some(u64::MAX) }.max_target_bytes(), two_gib);
+
+        // Positive values both lower and higher than 2 GiB are used as is.
+        let lower = 64 * 1024;
+        let higher = 4 * 1024 * 1024 * 1024;
+        assert_eq!(LimitSettings { max_target_bytes: Some(lower) }.max_target_bytes(), lower);
+        assert_eq!(LimitSettings { max_target_bytes: Some(higher) }.max_target_bytes(), higher);
+
+        // Config without [limits] loads with the default cap and saves unchanged without adding [limits].
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Settings::default().save_to(&path).unwrap();
+        let initial = std::fs::read_to_string(&path).unwrap();
+        assert!(!initial.contains("[limits]") && !initial.contains("max_target_bytes"), "{initial}");
+        let reloaded = Settings::load_from(&path);
+        assert_eq!(reloaded.max_target_bytes(), two_gib);
+        reloaded.save_to(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), initial);
+
+        // Parsing [limits] from config.toml handles 0, lower, and higher caps and round-trips set values.
+        let zero = read_settings("version = 3\n[limits]\nmax_target_bytes = 0\n").unwrap();
+        assert_eq!(zero.max_target_bytes(), two_gib);
+
+        let mut custom = Settings::default();
+        custom.limits.max_target_bytes = Some(higher);
+        custom.save_to(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("[limits]") && saved.contains("max_target_bytes"), "{saved}");
+        let loaded = Settings::load_from(&path);
+        assert_eq!(loaded.limits.max_target_bytes, Some(higher));
+        assert_eq!(loaded.max_target_bytes(), higher);
+
+        let low = read_settings(&format!("version = 3\n[limits]\nmax_target_bytes = {lower}\n")).unwrap();
+        assert_eq!(low.max_target_bytes(), lower);
     }
 }

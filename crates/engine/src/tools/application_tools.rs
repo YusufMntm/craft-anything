@@ -814,16 +814,17 @@ pub struct ProjectionParams {
 
 fn projection_inventory(ctx: &Ctx<'_>, p: &ProjectionParams) -> Result<(Inventory, Subject, Option<String>), ToolError> {
     let limits = InvLimits { max_depth: 2, ..InvLimits::default() };
+    let cap = ctx.session.settings.max_target_bytes();
     if let Some(v) = &p.inventory {
         let ev = resolve_evidence_input(ctx, v, &["core_archive_show"])?;
-        let (inv, subject) = recorded_inventory(&ev, limits, &ctx.cancel)?;
+        let (inv, subject) = recorded_inventory(&ev, limits, cap, &ctx.cancel)?;
         return Ok((inv, subject, Some(ev.id)));
     }
     let path = match &p.path {
         Some(x) => abs_path(x, "path")?,
         None => ctx.session.active()?.target.path.clone(),
     };
-    let (inv, subject) = inventory_path(&path, limits, &ctx.cancel)?;
+    let (inv, subject) = inventory_path(&path, limits, cap, &ctx.cancel)?;
     Ok((inv, subject, None))
 }
 

@@ -31,6 +31,11 @@ impl TargetContext {
     }
 
     pub fn open(&self, clean_room: bool) -> Result<Target, ToolError> {
+        self.open_with_cap(clean_room, MAX_TARGET_BYTES)
+    }
+
+    /// Open a shared target, refusing regular files larger than `max_bytes`.
+    pub fn open_with_cap(&self, clean_room: bool, max_bytes: u64) -> Result<Target, ToolError> {
         if !self.path.is_absolute() || self.sha256.len() != 64 || !self.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(ToolError::invalid("A shared target needs an absolute path and a SHA-256 hash."));
         }
@@ -45,7 +50,7 @@ impl TargetContext {
                 raw: self.raw.clone(),
             }
         } else {
-            let target = Target::load(&self.path)?;
+            let target = Target::load_with_cap(&self.path, max_bytes)?;
             if target.sha256 != self.sha256 {
                 return Err(ToolError::invalid("The shared target changed after it was opened.")
                     .with_remediation("Reopen the target in Craft Anything, then start a new conversation."));
@@ -253,6 +258,11 @@ pub struct RawSpec {
 impl Target {
     /// Load a file or directory.
     pub fn load(path: &Path) -> Result<Target, ToolError> {
+        Target::load_with_cap(path, MAX_TARGET_BYTES)
+    }
+
+    /// Load a file or directory, refusing regular files larger than `max_bytes`.
+    pub fn load_with_cap(path: &Path, max_bytes: u64) -> Result<Target, ToolError> {
         let meta = std::fs::metadata(path).map_err(|e| ToolError::io(path.display(), e))?;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
         if meta.is_dir() {
@@ -267,7 +277,7 @@ impl Target {
                 raw: None,
             });
         }
-        let bytes = craft_anything_platform::fs::read_file_capped(path, MAX_TARGET_BYTES)?;
+        let bytes = craft_anything_platform::fs::read_file_capped(path, max_bytes)?;
         Ok(Target::from_bytes(path.to_path_buf(), name, bytes))
     }
 
@@ -287,7 +297,7 @@ impl Target {
     }
 
     /// Fail if the file on disk no longer matches what we loaded, refusing files larger than `cap`.
-    fn check_unchanged_with_cap(&self, cap: u64) -> Result<(), ToolError> {
+    pub fn check_unchanged_with_cap(&self, cap: u64) -> Result<(), ToolError> {
         if self.kind == TargetKind::Directory {
             return Ok(());
         }

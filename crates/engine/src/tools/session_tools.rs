@@ -190,7 +190,7 @@ fn core_target_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         return Err(ToolError::invalid(format!("{} is not an absolute path", p.path))
             .with_remediation("Pass the full path, e.g. /Users/me/Downloads/app.exe or C:\\Apps\\app.exe."));
     }
-    let mut target = Target::load(&path)?;
+    let mut target = Target::load_with_cap(&path, ctx.session.settings.max_target_bytes())?;
     match p.format.as_deref() {
         None => {}
         Some("raw-binary") => {
@@ -769,5 +769,50 @@ mod tests {
         let e2 = Engine::new(crate::testing::session());
         let r = e2.call("core_evidence_import", json!({"path": path}), CallOptions::new(Caller::Cli)).unwrap().to_json();
         assert_eq!(r["result"]["unknowns_added"], 1);
+    }
+
+    #[test]
+    fn target_open_and_restore_enforce_configured_max_target_bytes() {
+        use crate::target::{Target, TargetContext};
+        use craft_anything_evidence::ErrorCode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let small = dir.path().join("small.txt");
+        let big = dir.path().join("big.txt");
+        std::fs::write(&small, b"0123456789abcdef").unwrap();
+        std::fs::write(&big, b"0123456789abcdefX").unwrap();
+
+        let cap = 16;
+        let mut session = crate::testing::session();
+        session.settings.limits.max_target_bytes = Some(cap);
+        let engine = Engine::new(session);
+
+        // Over the configured cap: refused with the existing OverLimit error.
+        let err = engine.call("core_target_open", json!({"path": big}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::OverLimit);
+        assert!(err.message.contains("big.txt"), "{}", err.message);
+
+        let triage_err = engine.call("core_target_triage", json!({"path": big}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert_eq!(triage_err.code, ErrorCode::OverLimit);
+
+        // At/under the configured cap: opens and triages.
+        engine.call("core_target_open", json!({"path": small}), CallOptions::new(Caller::Cli)).unwrap();
+        engine.call("core_target_triage", json!({"path": small}), CallOptions::new(Caller::Cli)).unwrap();
+
+        // Archive inventory honours the configured cap and keeps smaller caller-supplied limits.
+        let inv_over = engine.call("core_archive_show", json!({"path": big}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert_eq!(inv_over.code, ErrorCode::OverLimit);
+        let inv_smaller = engine.call("core_archive_show", json!({"path": small, "max_total_bytes": 8}), CallOptions::new(Caller::Cli)).unwrap_err();
+        assert_eq!(inv_smaller.code, ErrorCode::OverLimit);
+        engine.call("core_archive_show", json!({"path": small}), CallOptions::new(Caller::Cli)).unwrap();
+
+        // Restoring shared targets in Deep mode also enforces the session's configured cap.
+        let big_ctx = TargetContext::from_target(&Target::load(&big).unwrap());
+        let small_ctx = TargetContext::from_target(&Target::load(&small).unwrap());
+        let mut restored = crate::testing::session();
+        restored.settings.limits.max_target_bytes = Some(cap);
+        assert_eq!(restored.restore_targets(&[big_ctx]).unwrap_err().code, ErrorCode::OverLimit);
+        restored.restore_targets(&[small_ctx]).unwrap();
+        assert_eq!(restored.active().unwrap().target.path, small);
     }
 }

@@ -203,7 +203,8 @@ impl Session {
         if targets.len() > 128 {
             return Err(ToolError::invalid("At most 128 targets can be shared with an agent."));
         }
-        let opened: Result<Vec<_>, _> = targets.iter().map(|target| target.open(self.clean_room())).collect();
+        let cap = self.settings.max_target_bytes();
+        let opened: Result<Vec<_>, _> = targets.iter().map(|target| target.open_with_cap(self.clean_room(), cap)).collect();
         for target in opened? {
             self.add_target(target);
         }

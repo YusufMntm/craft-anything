@@ -27,6 +27,8 @@ A saved `User` message with pictures is `{text, pictures: [paths]}`, where the p
 copies in the project's `attachments/`; one without pictures stays the plain string earlier
 versions wrote.
 
+In `config.toml`, an optional `[limits]` table with a positive `max_target_bytes` sets the target-read byte cap on every OS (omitted, `0` and `u64::MAX` use the 2 GiB default; there is no environment variable).
+
 Other JSON in a project (`assets.json`, `inbox/` except `build-progress.json`, `queued-request.json` and `*.delivery.json`, `checks/`,
 evidence records) has no version yet; add one the first time its shape changes.
 
