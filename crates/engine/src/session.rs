@@ -129,6 +129,11 @@ pub struct Session {
 }
 
 impl Session {
+    /// The root of the open project, if one is open.
+    pub fn project_root(&self) -> Option<std::path::PathBuf> {
+        self.project.as_ref().map(|p| p.root.clone())
+    }
+
     /// Start a session with caller-supplied `settings`. Leaves `settings_stamp` unknown (`None`)
     /// because `settings` was read or constructed before this call, so the first reload checks
     /// `config.toml` instead of pairing older settings with a newer file's stamp.
