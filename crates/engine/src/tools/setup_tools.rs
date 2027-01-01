@@ -601,7 +601,7 @@ fn engines_install(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolE
             ctx.session.refresh_settings_stamp();
         }
         // Set up, but not able to decompile here yet: said now, not at the first decompile.
-        let missing = s.ghidra_status().missing_decompiler.map(|m| m.to_string());
+        let missing = ctx.session.settings.ghidra_status().missing_decompiler.map(|m| m.to_string());
         return Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string(), "decompiler_missing": missing})));
     }
     Ok(ToolOutput::Value(json!({"installed": id, "path": path.display().to_string()})))
