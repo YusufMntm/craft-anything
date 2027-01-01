@@ -40,10 +40,13 @@ pub mod raw_view;
 pub mod report;
 mod requests_ui;
 pub mod schema_form;
+pub mod settings_save;
 pub mod settings_ui;
 pub mod sidebar;
 pub mod slash;
 pub mod state;
+#[cfg(test)]
+mod test_harness;
 pub mod theme;
 pub mod titlebar;
 pub mod usage;
@@ -280,14 +283,14 @@ pub enum Done {
     /// check that asked: a result from before a save or another check is stale.
     BackendKeys {
         request: u64,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
     },
     /// A saved-key mutation finished: the refreshed status, the error to report (if any), and the
     /// key that was saved so a matching draft can be cleared.
     BackendKeyResult {
         request: u64,
         name: String,
-        keys: std::collections::BTreeMap<String, bool>,
+        keys: std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>,
         error: Option<String>,
         saved_key: Option<String>,
         forgot: bool,
@@ -320,7 +323,7 @@ pub enum Done {
     Created {
         ws: Box<craft_anything_engine::workspace::Workspace>,
         request: String,
-        backend: String,
+        backend: Option<String>,
         /// Why the pictures couldn't be copied, if they couldn't.
         pictures: Option<String>,
         /// The folder already held a project: the request is its follow-up, not a new project's.
@@ -341,6 +344,10 @@ pub enum Done {
         result: Result<String, ToolError>,
         /// It picked "Start, and use these for every new project" on a limits card.
         every_new_project: bool,
+    },
+    /// A builder was chosen on a worker. The window applies it; see `pending_builder`.
+    BuilderChosen {
+        name: String,
     },
     /// A message's pictures were copied into its project (see `CraftApp::deliver`).
     Attached {
@@ -426,6 +433,16 @@ pub struct TargetInfo {
     pub path: PathBuf,
     pub sha256: String,
     pub bytes: Arc<[u8]>,
+    /// Whether the built-in decoder can read this target's code (native kinds only).
+    pub decoder: bool,
+}
+
+/// The decoder answer cached for this exact open target, if the last snapshot has it. The match
+/// is on id, hash and kind together, never the hash alone: the same bytes can be open twice under
+/// different kinds (an unsupported-architecture ELF, and the same file declared raw x86), and
+/// those two have different answers.
+fn cached_decoder(previous: &[TargetInfo], id: &str, sha256: &str, kind: TargetKind) -> Option<bool> {
+    previous.iter().find(|p| p.id == id && p.sha256 == sha256 && p.kind == kind).map(|p| p.decoder)
 }
 
 /// Cached choices and editable values for one backend/model. Changes save immediately; controls
@@ -517,6 +534,8 @@ pub struct Prefs {
 
 pub const PREFS_KEY: &str = "craft-anything-ui";
 const LEDGER_VIEW_CAP: usize = 300;
+/// How long a failed settings write waits before it is tried again (its error stays on screen meanwhile).
+const SETTINGS_RETRY: Duration = Duration::from_secs(5);
 
 /// Frames that must have been shown before [`CraftApp::after_first_frames`] runs its callback.
 const FIRST_FRAMES: u32 = 2;
@@ -623,6 +642,8 @@ pub struct CraftApp {
     pub server_form: ServerForm,
     /// Every project's rebuild in this window: working, waiting their turn, or finished.
     pub runs: craft_anything_ai::rebuild::RunSet,
+    /// Builds whose builder is being chosen on a worker, so the window never waits on a port or an SSH tunnel.
+    pub(crate) pending_builder: Vec<project::PendingBuilder>,
     /// What was typed for each note still waiting for a builder, by note id, to put back in the
     /// prompt box when the note is taken back.
     pub drafts: std::collections::HashMap<u64, project::Draft>,
@@ -691,10 +712,10 @@ pub struct CraftApp {
     /// Which asset providers have a key set up, by provider id (`None` until checked; the keys
     /// themselves never come into the app).
     pub asset_keys: Option<std::collections::BTreeMap<String, bool>>,
-    /// Which API backends have a key saved in the app, by backend name (`None` until checked; the
+    /// Each API backend's saved-key state in the app, by backend name (`None` until checked; the
     /// keys themselves never come into the app). `backend_keys_request` drops a result from before
     /// a save or a newer check.
-    pub backend_keys: Option<std::collections::BTreeMap<String, bool>>,
+    pub backend_keys: Option<std::collections::BTreeMap<String, craft_anything_ai::BackendKeyState>>,
     backend_keys_request: u64,
     /// The newest backends snapshot shown (`Done::Backends`): one read before it, from a job that
     /// finished later, is dropped, so a slow refresh can't put back what a save just changed.
@@ -724,9 +745,6 @@ pub struct CraftApp {
     /// Distinguish repeated error occurrences without changing the persisted toast representation.
     pub(crate) toast_error_revision: u64,
     settings_dirty: bool,
-    /// True while UI settings edits have not yet been successfully saved to disk, even if
-    /// `settings_dirty`, `save_due`, and `saving` are all clear after a failed debounced save.
-    settings_unsaved: bool,
     /// Unsaved UI edits recorded since the last successful save, kept on the UI side too so an
     /// exit while the engine session is busy can still defer just the changed-field patch.
     unsaved_ui_edits: craft_anything_engine::settings::PendingUiEdits,
@@ -739,9 +757,8 @@ pub struct CraftApp {
     /// `on_exit`), so external reloads sync into `self.settings` without overwriting direct
     /// demo/test edits.
     seen_settings_rev: u64,
-    /// When to write the settings to disk: a moment after the last change, so typing a path
-    /// saves once, not once per letter.
-    save_due: Option<Instant>,
+    /// What is still to be written to config.toml, and when (see [`settings_save::SettingsSaves`]).
+    saves: settings_save::SettingsSaves,
     /// The save being written (one at a time; a change meanwhile saves again after it).
     saving: Option<u64>,
     /// A new project being made (Start waits for it).
@@ -751,6 +768,8 @@ pub struct CraftApp {
     roles_wanted: Vec<(craft_anything_ai::Role, Option<String>)>,
     /// The job saving role choices, while one runs.
     roles_job: Option<u64>,
+    /// The request each rail list waits for or shows: any other answer, come late, isn't shown.
+    rail_jobs: std::collections::HashMap<RailKind, u64>,
     /// A Start that waits for role choices to be saved, so the build uses them.
     start_after_roles: Option<state::MakeDraft>,
     /// Jobs started before the last role save ended have this smaller id: their list of AIs may
@@ -855,6 +874,7 @@ impl CraftApp {
             extractor: None,
             roles_wanted: Vec::new(),
             roles_job: None,
+            rail_jobs: std::collections::HashMap::new(),
             start_after_roles: None,
             roles_floor: 0,
             missing_key: Default::default(),
@@ -875,6 +895,7 @@ impl CraftApp {
             row_tests: Default::default(),
             server_form: ServerForm::default(),
             runs: craft_anything_ai::rebuild::RunSet::new(craft_anything_engine::settings::BuildSettings::default().parallel),
+            pending_builder: Vec::new(),
             drafts: Default::default(),
             pending_paste: None,
             pending_attach_checks: Default::default(),
@@ -920,11 +941,10 @@ impl CraftApp {
             background_done: false,
             toast_error_revision: 0,
             settings_dirty: false,
-            settings_unsaved: false,
             unsaved_ui_edits: Default::default(),
             settings_base,
             seen_settings_rev,
-            save_due: None,
+            saves: settings_save::SettingsSaves::default(),
             saving: None,
             creating: None,
             signing_in: None,
@@ -1135,7 +1155,7 @@ impl CraftApp {
     /// Mark settings changed: they are pushed into the session and saved on a worker.
     pub fn settings_changed(&mut self) {
         self.settings_dirty = true;
-        self.settings_unsaved = true;
+        self.saves.change();
     }
 
     /// Set app zoom from a Settings control or keyboard shortcut, not from the native device scale.
@@ -1191,20 +1211,20 @@ impl CraftApp {
                 drop(s);
                 self.view_dirty = true;
                 if self.persist {
-                    self.save_due = Some(Instant::now() + QUIET);
+                    self.saves.schedule(Instant::now() + QUIET);
                 }
             }
         }
-        let Some(due) = self.save_due.filter(|_| self.saving.is_none()) else { return };
+        let Some(due) = self.saves.due().filter(|_| self.saving.is_none()) else { return };
         let wait = due.saturating_duration_since(Instant::now());
         if !wait.is_zero() {
             ctx.request_repaint_after(wait);
             return;
         }
-        self.save_due = None;
+        let covers = self.saves.take_due();
         let engine = self.engine.clone();
         // What's in the session when it runs, so the newest settings are the ones written.
-        self.saving = Some(self.jobs.spawn("Save settings", false, move |_| {
+        let job = self.jobs.spawn("Save settings", false, move |_| {
             // The session is let go before saving: the save may wait (a bounded time) for another
             // process's save of config.toml. An older snapshot can't undo a later model selection:
             // a save writes only the fields this copy changed since it was last saved.
@@ -1220,7 +1240,9 @@ impl CraftApp {
             session.clear_saved_ui_edits(&pending);
             session.refresh_settings_stamp();
             Ok(Done::SavedSettings(pending))
-        }));
+        });
+        self.saves.started(job, covers);
+        self.saving = Some(job);
     }
 
     pub fn set_mode(&mut self, mode: Mode) {
@@ -1264,7 +1286,7 @@ impl CraftApp {
         let Some(mut s) = self.engine.try_session() else { return };
         let mut adopted_settings = None;
         let mut adopted_ai = None;
-        if !self.settings_dirty && self.save_due.is_none() && self.saving.is_none() {
+        if !self.settings_dirty && !self.saves.pending() && self.saving.is_none() {
             s.reload_settings_if_changed();
             let rev = s.settings_rev();
             if rev != self.seen_settings_rev {
@@ -1280,6 +1302,7 @@ impl CraftApp {
                 }
             }
         }
+        let previous = &self.view.targets;
         let targets = s
             .targets()
             .map(|t| TargetInfo {
@@ -1289,6 +1312,9 @@ impl CraftApp {
                 path: t.target.path.clone(),
                 sha256: t.target.sha256.clone(),
                 bytes: t.target.bytes.clone(),
+                // Parsing the image to learn this is done once per open target, not per refresh.
+                decoder: cached_decoder(previous, &t.target.id, &t.target.sha256, t.target.kind)
+                    .unwrap_or_else(|| craft_anything_engine::tools::native_common::decoder_supported(&t.target)),
             })
             .collect();
         let project_root = s.project.as_ref().map(|p| p.root.clone());
@@ -1315,6 +1341,13 @@ impl CraftApp {
             self.settings_base.ai = ai;
         }
         self.view = view;
+        if self.view_project_root != project_root {
+            // Another project may have as many records: read its list, from the newest.
+            self.state.lists.remove(&RailKind::Saved);
+            self.rail_jobs.remove(&RailKind::Saved);
+            self.state.saved_offset = 0;
+            self.state.saved_turned = Some(false);
+        }
         self.view_project_root = project_root;
         self.view_dirty = false;
         self.last_view = Some(Instant::now());
@@ -1384,6 +1417,7 @@ impl CraftApp {
         let title = spec.title.to_string();
         self.log(false, format!("Running {id}"));
         let chat = matches!(route, Route::Chat { .. });
+        let rail = if let Route::Rail(k) = &route { Some(*k) } else { None };
         let writes = self.changes_project_list(tool, &params);
         let job = self.jobs.spawn(title, true, move |j| {
             let detached_no_target = if detach_workspace {
@@ -1393,7 +1427,7 @@ impl CraftApp {
                     && chat
                     && params.get("path").is_none()
                     && params.get("target_id").is_none()
-                    && matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview")
+                    && (matches!(id.as_str(), "core_target_triage" | "core_overview_show" | "native_overview") || chat::is_local_tool(&id))
             } else {
                 false
             };
@@ -1412,6 +1446,9 @@ impl CraftApp {
         }
         if chat {
             self.chat_jobs.push(job);
+        }
+        if let Some(k) = rail {
+            self.rail_jobs.insert(k, job);
         }
     }
 
@@ -1490,6 +1527,16 @@ impl CraftApp {
         saved
     }
 
+    /// The tool saved the request for a new builder conversation and its line in the feed: show both
+    /// when it was for the open project.
+    fn fresh_conversation_asked(&mut self, saved: &Value) {
+        if let Some(ws) = self.workspace.as_mut().filter(|w| saved["project"].as_str().is_some_and(|p| w.root == std::path::Path::new(p))) {
+            let _ = ws.reload();
+            let ws = ws.clone();
+            self.read_conversation(&ws);
+        }
+    }
+
     fn acted(&mut self, job: u64, tool: &str, params: &Value, result: Result<Value, ToolError>) {
         match (tool, result) {
             ("project_preview", Ok(v)) => {
@@ -1498,7 +1545,10 @@ impl CraftApp {
                 self.open_url = url;
             }
             ("project_play", Ok(v)) if v["already_running"].as_bool() == Some(true) => self.toast(tr("It's already open."), false),
-            ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => self.toast(pins::quit_at_once(&v), true),
+            ("project_play", Ok(v)) if !v["closed_at_once"].is_null() => {
+                let (text, is_error) = pins::quit_at_once(&v);
+                self.toast(text, is_error);
+            }
             ("project_play", Ok(_)) => self.toast(tr("Starting… it opens in its own window."), false),
             ("project_play", Err(e)) => self.toast(format!("{} {}", tr("Couldn't start it."), e.for_people()), true),
             (
@@ -1519,6 +1569,10 @@ impl CraftApp {
                     self.read_conversation(&ws);
                 }
                 self.toast(tr("Called done. A new message carries on from here."), false);
+            }
+            (craft_anything_ai::rebuild::tools::FRESH_CONVERSATION_TOOL, Ok(v)) => {
+                self.fresh_conversation_asked(&v);
+                self.toast(tr("The builder's next turn starts a new conversation."), false);
             }
             ("project_approvals_set", r) => self.approval_set(r),
             ("project_questions_set", Ok(v)) => {
@@ -1743,6 +1797,15 @@ impl CraftApp {
         }
     }
 
+    /// Without an AI: `question` (shown as the person's message) is answered by the built-in `tool`
+    /// on the active target, as a proof card. It never runs the first look, which it would repeat
+    /// (#3397).
+    pub fn ask_local(&mut self, question: &str, tool: &str) {
+        self.state.chat.push(ChatItem::User(question.to_string()));
+        let intro = tr("There's no AI brain set up yet, so here's what the built-in engines found:");
+        self.run_tool_with(tool, json!({}), Route::Chat { intro, cta: true }, Consent::NotAsked, true);
+    }
+
     /// Load the current rail list if it hasn't been.
     pub fn ensure_rail_loaded(&mut self) {
         let kind = self.state.rail;
@@ -1759,9 +1822,10 @@ impl CraftApp {
 
     pub fn load_rail(&mut self, kind: RailKind) {
         if kind == RailKind::Saved {
-            self.load_saved();
+            self.load_saved(self.state.saved_offset);
             return;
         }
+        self.rail_jobs.remove(&kind);
         let target = self.view.active_target().map(|t| (t.kind, t.path.display().to_string()));
         let Some(tool) = self.first_tool(kind.tools(target.as_ref().map(|t| t.0))) else {
             self.state.lists.insert(kind, Fill::Unavailable(i18n::trf("{name} isn't available yet in this build.", &[("name", &tr(kind.title()))])));
@@ -1776,15 +1840,24 @@ impl CraftApp {
         self.run_tool(tool, params, Route::Rail(kind), Consent::NotAsked);
     }
 
-    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list.
-    pub fn load_saved(&mut self) {
+    /// Another target: its lists are still to be read.
+    fn clear_lists(&mut self) {
+        self.state.lists.clear();
+        self.rail_jobs.clear();
+    }
+
+    /// Read one kind of saved findings (`core_evidence_groups_list`) into the Saved findings list,
+    /// a page at a time: the page starts `offset` records after the newest one.
+    pub fn load_saved(&mut self, offset: usize) {
         use craft_anything_engine::tools::evidence_groups::GROUPS_TOOL;
         self.state.saved_seen = Some(self.view.ledger_len);
+        self.state.saved_offset = offset;
+        self.rail_jobs.remove(&RailKind::Saved);
         if let Some(blocked) = self.blocked(GROUPS_TOOL) {
             self.state.lists.insert(RailKind::Saved, blocked);
             return;
         }
-        let params = json!({"group": self.state.saved_group, "offset": 0, "limit": 500});
+        let params = json!({"group": self.state.saved_group, "offset": offset, "limit": 500});
         self.run_tool(GROUPS_TOOL, params, Route::Rail(RailKind::Saved), Consent::NotAsked);
     }
 
@@ -2166,8 +2239,10 @@ impl CraftApp {
             );
             let Some(h) = picked else { return Ok(Done::Wrote { what: "report".into(), path: None }) };
             let path = h.path().to_path_buf();
-            // Written by the core_report_save tool, as any other client would.
-            let params = json!({"path": path.display().to_string(), "text": md});
+            // Written by the core_report_save tool, as any other client would. The person picked this
+            // file in the save dialog, so it may replace an existing one; the tool still refuses an open
+            // target or a file in the project folder, and that refusal comes back here as the job's error.
+            let params = json!({"path": path.display().to_string(), "text": md, "overwrite": true});
             engine.call("core_report_save", params, CallOptions::new(Caller::Ui)).map_err(|e| e.message)?;
             Ok(Done::Wrote { what: "report".into(), path: Some(path) })
         });
@@ -2225,6 +2300,16 @@ impl CraftApp {
     /// Apply a completed background job, reporting failures and accepting picker results only for matching requests.
     fn handle_done(&mut self, done: jobs::Finished<Done>) {
         let job = done.job;
+        if let Some(i) = self.pending_builder.iter().position(|p| p.job == job) {
+            let pending = self.pending_builder.remove(i);
+            let outcome = match done.result {
+                Ok(Done::BuilderChosen { name }) => Ok(name),
+                Ok(_) => Err(tr("Choosing a builder stopped before a builder was chosen.")),
+                Err(e) => Err(e),
+            };
+            self.finish_builder_choice(pending, outcome);
+            return;
+        }
         // A project write that just finished may have changed the open project's saved entry.
         // A projects read started before it could hold the file from before it, so start a new
         // one now (or when the last of several writes finishes, see `refresh_projects`).
@@ -2249,10 +2334,9 @@ impl CraftApp {
             self.view_dirty = true;
             if let Ok(Done::SavedSettings(saved)) = &done.result {
                 self.unsaved_ui_edits.remove_saved(saved);
-                if !self.settings_dirty && self.save_due.is_none() && self.unsaved_ui_edits.is_empty() {
-                    self.settings_unsaved = false;
-                }
             }
+            // A failed write stays pending and is retried; a write that worked clears only the changes it covered.
+            self.saves.finished(job, done.result.is_ok(), Instant::now() + SETTINGS_RETRY);
         }
         if self.creating == Some(job) {
             self.creating = None;
@@ -2292,6 +2376,10 @@ impl CraftApp {
                     }
                 }
                 self.conversation_job_failed(job);
+                // An earlier answer isn't shown in place of a list's latest: say why there is none.
+                if let Some(kind) = self.rail_jobs.iter().find_map(|(kind, id)| (*id == job).then_some(*kind)) {
+                    self.state.lists.insert(kind, Fill::Error(e.clone(), None));
+                }
                 // A question whose worker failed says why where its answer would be.
                 if let Some(asked) = self.asked.values_mut().flatten().find(|a| a.job == Some(job)) {
                     asked.settle(Err(e));
@@ -2373,6 +2461,7 @@ impl CraftApp {
             Done::Facts(f) => self.facts_read(job, Some(f)),
             Done::PicturesAdded(added) => self.pictures_added(added),
             Done::Created { ws, request, backend, pictures, attached, feed } => self.created(*ws, request, backend, pictures, attached, feed),
+            Done::BuilderChosen { .. } => {}
             Done::ProjectFeed { root, items } => self.conversation_read(job, root, items),
             Done::ProjectAnswer { root, id, shown, result, every_new_project } => self.answer_written(job, root, id, shown, result, every_new_project),
             Done::Thumb { path, image } => self.thumb_ready(path, image),
@@ -2386,7 +2475,7 @@ impl CraftApp {
                         streaming: false,
                     });
                 } else {
-                    self.tool_done(tool, params, route, result, detach_workspace);
+                    self.tool_done(job, tool, params, route, result, detach_workspace);
                 }
             }
             Done::Acted { tool, params, result } => self.acted(job, tool, &params, result),
@@ -2405,7 +2494,7 @@ impl CraftApp {
                     self.settings.recent.insert(0, path.clone());
                     self.settings.recent.truncate(12);
                     self.settings_changed();
-                    self.state.lists.clear();
+                    self.clear_lists();
                     self.state.views.clear();
                     self.state.selection = None;
                     self.view_dirty = true;
@@ -2636,7 +2725,7 @@ impl CraftApp {
         }
     }
 
-    fn tool_done(&mut self, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
+    fn tool_done(&mut self, job: u64, tool: String, params: Value, route: Route, result: Result<ToolOutput, ToolError>, detach: bool) {
         self.view_dirty = true;
         let fill = match &result {
             Ok(ToolOutput::Evidence(e)) => Fill::Ready(e.clone()),
@@ -2649,9 +2738,17 @@ impl CraftApp {
             Ok(_) => self.log(false, format!("{tool} finished")),
             Err(e) => self.log(true, format!("{tool}: {}", e.message)),
         }
+        // Run from the palette, it shows on the open project's page as its button does.
+        if tool == craft_anything_ai::rebuild::tools::FRESH_CONVERSATION_TOOL
+            && let Ok(ToolOutput::Value(v)) = &result
+        {
+            self.fresh_conversation_asked(v);
+        }
         match route {
             Route::Rail(k) => {
-                self.state.lists.insert(k, fill);
+                if self.rail_jobs.get(&k) == Some(&job) {
+                    self.state.lists.insert(k, fill);
+                }
             }
             Route::View(t) => {
                 self.state.views.insert(t, fill);
@@ -2807,7 +2904,7 @@ impl CraftApp {
             && self.ending.is_empty()
             && !self.conversation.as_ref().is_some_and(|c| c.is_busy())
             && !self.settings_dirty
-            && self.save_due.is_none()
+            && self.saves.due().is_none()
             && self.saving.is_none()
             && self.signing_in.is_none()
             && self.creating.is_none()
@@ -3114,6 +3211,11 @@ pub fn guard_ui(ui: &mut egui::Ui, what: &str, f: impl FnOnce(&mut egui::Ui)) {
 
 impl eframe::App for CraftApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // macOS: the close button hides the app, which keeps running in the Dock. This runs in
+        // `logic` rather than `ui`, because eframe skips `ui` while the window is hidden, and a
+        // close (for example Accessibility's AXClose) then has to be kept here too.
+        #[cfg(target_os = "macos")]
+        closing::keep_running(ctx, craft_anything_platform::window::hide_this_app);
         self.background(ctx);
         self.background_done = true;
     }
@@ -3131,9 +3233,6 @@ impl eframe::App for CraftApp {
                 ui.ctx().request_repaint();
             }
         }
-        // macOS: the close button hides the app, which keeps running in the Dock.
-        #[cfg(target_os = "macos")]
-        closing::keep_running(ui.ctx(), craft_anything_platform::window::hide_this_app);
         self.show(ui);
     }
 
@@ -3165,7 +3264,7 @@ impl eframe::App for CraftApp {
         }
         craft_anything_engine::tools::deep::stop_analyses(std::time::Duration::from_secs(12));
         // A change not written yet (or one being written as the window closed) is written now.
-        if self.persist && (self.settings_dirty || self.settings_unsaved || self.save_due.is_some() || self.saving.is_some()) {
+        if self.persist && (self.settings_dirty || self.saves.pending()) {
             let engine = self.engine.clone();
             let taken = engine.try_session().map(|mut session| {
                 session.label("Save settings on exit");
@@ -3186,8 +3285,6 @@ impl eframe::App for CraftApp {
                             self.seen_settings_rev = session.settings_rev();
                         }
                         self.unsaved_ui_edits.remove_saved(&pending);
-                        self.settings_unsaved = !self.unsaved_ui_edits.is_empty();
-                        self.save_due = None;
                         // This full save supersedes any deferred edits left by a failed recovery.
                         if let Err(e) = Settings::discard_pending(&path) {
                             log::error!("Couldn't discard superseded settings on exit: {}", e.message);
@@ -3736,6 +3833,31 @@ mod backend_snapshot_tests {
         );
         assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })));
 
+        // 3c. A no-AI local question (`ask_local`) detaches A too, and gets the same "Open something
+        //     first" guidance as the first look, not an error card, since its target vanished.
+        attach();
+        app.state.chat.clear();
+        engine.session().add_target(craft_anything_engine::Target::from_bytes(file_b.clone(), "other.bin".into(), b"unrelated target B".to_vec()));
+        app.mark_dirty();
+        app.refresh_view();
+        let chat_before = app.chat_jobs.len();
+        app.ask_local("What readable text is inside?", "native_strings_browse");
+        let local_jobs: Vec<u64> = app.chat_jobs[chat_before..].to_vec();
+        assert!(!local_jobs.is_empty(), "ask_local spawned a chat job");
+        drain_jobs(&mut app, &local_jobs);
+        assert!(engine.session().project.is_none(), "ask_local detached build workspace A");
+        assert!(
+            matches!(app.state.chat.first(), Some(ChatItem::User(q)) if q == "What readable text is inside?"),
+            "the question is shown as the person's message: {:?}",
+            app.state.chat
+        );
+        assert!(
+            app.state.chat.iter().any(|item| matches!(item, ChatItem::Assistant { text, .. } if text.contains("Open something first"))),
+            "a detached local question guides the user to open something first: {:?}",
+            app.state.chat
+        );
+        assert!(!app.state.chat.iter().any(|item| matches!(item, ChatItem::Error { .. })), "{:?}", app.state.chat);
+
         // 4. "A game's files": each GameFiles action re-attaches A first, drains its own job(s),
         //    and asserts A was detached and its tool was not journaled into A.
         attach();
@@ -3899,6 +4021,59 @@ mod backend_snapshot_tests {
         app.refresh_view();
         assert_eq!(app.view.ledger.len(), 1);
         assert_eq!(app.view.ledger[0].id, ev_c.id, "refreshed view reloads when head id changes with the same project and count");
+    }
+
+    /// Answers a request for the Saved findings list that `load_saved` started.
+    fn answer_saved(app: &mut CraftApp, job: u64, offset: usize) {
+        app.tool_done(job, "t".into(), json!({}), Route::Rail(RailKind::Saved), Ok(ToolOutput::Value(json!({ "offset": offset }))), false);
+    }
+
+    /// Another kind of saved finding, page or target can be asked for before the last answer came.
+    #[test]
+    fn a_list_shows_the_answer_to_its_latest_request() {
+        let mut app = demo::app(demo::engine(Mode::Experienced, true));
+        app.load_saved(500);
+        let first = app.rail_jobs[&RailKind::Saved];
+        app.load_saved(0);
+        let second = app.rail_jobs[&RailKind::Saved];
+        answer_saved(&mut app, second, 0);
+        answer_saved(&mut app, first, 500);
+        assert!(matches!(app.state.lists.get(&RailKind::Saved), Some(Fill::Value(v)) if v["offset"] == 0), "{:?}", app.state.lists.get(&RailKind::Saved));
+        app.load_saved(1_000);
+        let third = app.rail_jobs[&RailKind::Saved];
+        app.handle_done(jobs::Finished { job: third, result: Err("It stopped.".into()) });
+        answer_saved(&mut app, second, 0);
+        assert!(matches!(app.state.lists.get(&RailKind::Saved), Some(Fill::Error(why, _)) if why == "It stopped."), "not left loading");
+        app.clear_lists();
+        answer_saved(&mut app, third, 1_000);
+        assert!(!app.state.lists.contains_key(&RailKind::Saved), "it was asked for before another target was picked");
+    }
+
+    /// Two projects can hold as many records, so their number doesn't say that they are others, and
+    /// the list of the one before can still come when the next one is open.
+    #[test]
+    fn another_projects_saved_findings_replace_the_ones_shown() {
+        use craft_anything_engine::project::{Project, Purpose};
+        let dir = tempfile::Builder::new().prefix("ca").tempdir().unwrap();
+        let engine = demo::engine(Mode::Experienced, true);
+        let mut app = demo::app(engine.clone());
+        let mut asked = None;
+        for name in ["one", "two"] {
+            engine.session().open_project(Project::create(&dir.path().join(name), name, Purpose::default()).unwrap()).unwrap();
+            app.mark_dirty();
+            app.refresh_view();
+            if let Some(job) = asked {
+                answer_saved(&mut app, job, 500);
+            }
+            assert!(!app.state.lists.contains_key(&RailKind::Saved), "{name}: its list is still to be read");
+            assert_eq!((app.state.saved_offset, app.state.saved_turned.take()), (0, Some(false)), "{name}: from the newest record, at its top");
+            app.load_saved(500);
+            asked = app.rail_jobs.get(&RailKind::Saved).copied();
+            app.mark_dirty();
+            app.refresh_view();
+            assert!(app.state.lists.contains_key(&RailKind::Saved), "{name}: the list stays while its project does");
+            assert_eq!(app.state.saved_turned, None, "{name}: where it was scrolled to");
+        }
     }
 
     /// Local loopback HTTP server that answers every request with HTTP 500 so `ApiConversation`
@@ -4276,5 +4451,26 @@ mod notice_tests {
         }
         assert!(!app.busy(), "nothing else is going on");
         assert!(delay <= Duration::from_secs(1), "{delay:?}");
+    }
+}
+
+#[cfg(test)]
+mod target_info_tests {
+    use super::*;
+
+    fn info(id: &str, kind: TargetKind, decoder: bool) -> TargetInfo {
+        TargetInfo { id: id.into(), name: "app".into(), kind, path: "app".into(), sha256: "same-bytes".into(), bytes: Arc::from([]), decoder }
+    }
+
+    /// The same bytes open as an unsupported ELF and as raw x86 keep their own decoder answers:
+    /// neither inherits the other's from the snapshot cache (#3397).
+    #[test]
+    fn the_decoder_cache_never_crosses_between_kinds_of_the_same_bytes() {
+        let previous = vec![info("t_elf", TargetKind::Elf, false), info("t_raw", TargetKind::RawBinary, true)];
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::Elf), Some(false));
+        assert_eq!(cached_decoder(&previous, "t_raw", "same-bytes", TargetKind::RawBinary), Some(true));
+        // A reopened target (new id, or same id under another kind) is worked out afresh.
+        assert_eq!(cached_decoder(&previous, "t_new", "same-bytes", TargetKind::Elf), None);
+        assert_eq!(cached_decoder(&previous, "t_elf", "same-bytes", TargetKind::RawBinary), None);
     }
 }

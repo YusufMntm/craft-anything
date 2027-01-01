@@ -87,6 +87,7 @@ Issues are ranked by people affected and how badly, after leaving out what's alr
 | 3 | R2.9 Everyday use, R2.10 Pinned builds | — | Open to anyone at any time; most lines stand alone |
 | 3 | R2.11 Project goals, R2.12 More asset providers | R2.9's build lock (R2.11); R5.3's spending decision (R2.12's limits) | Goals from two wide PRs (#416, #503), taken on a line at a time |
 | 3 | R2.13 Projects in git, R2.14 The project page, redesigned | R2.14's "go back to this version" waits for R2.13 | R2.14 goes in its listed order, feed first; R2.13 starts with its decision |
+| 3 | R2.15 The app's controls come from Craft UI | R2.14 on `main` | Porting during the redesign would mean redoing reviewed work |
 | 3 | R1.5 | — | Small leftovers |
 | Any | M3: R3.3, R3.9, R3.11 | — | Open lane |
 | Later | R4.1 macOS CLI | **decision** | Not before M5 |
@@ -725,6 +726,23 @@ Every round spends the person's money or quota. One that can't do anything shoul
       `r5.3-build-spending-limit.md`, and `r5.3-limit-cards.md` for the cards)
 - [ ] Watch a real long build step (a Claude Code subagent's `find /` on Windows, as in #2429) and
       check the note appears once, names the command, and stops after Pause
+- [x] #2436 (point 1): the person can have the builder's next turn start a new conversation (the
+      project page's "Start a new builder conversation", `rebuild_conversation_restart` in the CLI
+      and over MCP), since a long one is sent again on every turn (44.6M input tokens in one round,
+      3.6-5.4M per round with a new conversation each time). A person-owned `fresh_conversation` in
+      craft.json; the next run gives the agent no resume id and sends the brief with what the
+      project kept (the handoff, else the last reply), and clears it after that turn. Refused while
+      the project builds or waits to in that session - claimed: ilijachrchev, branch
+      feature/2436-fresh-builder-conversation
+- [ ] #2436: a build running in another process (the desktop app, while the CLI or an MCP client
+      asks) isn't seen by `rebuild_conversation_restart`, which only knows its own session's runs.
+      The running turn keeps its conversation either way (the request is read when a run starts),
+      but the refusal should come from a record every process can read
+- [ ] #2436: live check owed - a real Claude Code build after "Start a new builder conversation":
+      the next turn has no `--resume`, reads the project's notes first, and its input tokens drop
+- [ ] #2436: a new conversation with a coding agent leaves an API builder's `transcript.json` from
+      before it, so going back to that builder continues the older conversation
+- [ ] #2436: points 2 to 5 of the issue aren't on the roadmap yet: add a line for each that fits
 - [x] The command limit's note on a builder that has our tools (Codex, OpenCode) says the limit
       reaches the commands it runs through Craft Anything, as Codex builds do since #2864, and not
       its own shell commands; it said the limit reached none of them (#2973) — claimed:
@@ -947,9 +965,10 @@ been run live.
       its models load from its model list, a custom model or alias can be typed, and Test checks it
       before adding; key cards pick their model from the service's list instead of a fixed one, and
       each added AI has a Test button (claimed: ghzgod, branch feature/r5.4-endpoint-models)
-- [ ] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
+- [x] An OpenRouter card that is ready because `OPENROUTER_API_KEY` is set adds the default model
       with no picker; offer the service's model list there too, read with the environment key
       (found in review of #845; the saved row's Change… picks one after adding)
+      — claimed: haranishi, branch feature/r5.4-models-with-the-environment-key
 - [x] Pictures from your own ComfyUI server: pick it as the picture model, give its address, pick a
       checkpoint from the server's list (or an API-format workflow file), and Test checks the server
       before a build spends anything; no key, no cost (claimed: ghzgod, branch feature/r5.4-comfyui-pictures)
@@ -991,6 +1010,12 @@ been run live.
       Checked against a local stand-in for each API (#3140)
 - [ ] Send real PNG, JPEG, WebP and GIF pictures to a provider that takes them. The 1,600-token
       estimate per picture isn't every model's cost (review of #1175)
+- [ ] With `[ai] local_first` on, a build that names no builder uses the first enabled local
+      server that answers, chosen off the window thread, and never a cloud backend on its own
+      (#2460, in PR #2256). Every enabled local server is tried in turn, then `fallback_chain`;
+      when none answers, the build does not start and says which ones were tried. A named
+      builder stays named. Not yet run against a live local server
+      Claimed: supersfera-online, branch feature/r5.4-local-first
 
 ### R5.5 API-key builds fail in words people can use
 Owner: open · Status: todo
@@ -1417,6 +1442,13 @@ Owner: open · Status: in progress
       starts or at the first entry that isn't an instruction start there, and writes the override.
       Live on Ghidra 12.1.4: a Rust async function that timed out after 15 min decompiles in 16 s
       (121 tables) — claimed: justinjohn0306, branch `bugfix/r1.5-bound-unguarded-jump-tables`
+- [x] Visual C++'s two-level switches (a table of bytes in front of the jump table) get their real
+      cases from Ghidra (#2985). When the bounds check lets 256 values or more through, or there is
+      none, Ghidra read 256 entries and took what follows the table for code: invented cases, or a
+      decompile that never ended. The bridge now gives it the table's own targets when the table,
+      its bytes and the function's instructions agree. Live on Ghidra 12.1.4, also over programs
+      built with Visual C++.
+      — claimed: haranishi, branch bugfix/2985-visual-cpp-two-level-switches
 - [x] The jump-table sweep finds the next function with a loop that always breaks on its first
       pass, which fails SonarCloud's reliability gate on `main` (java:S1751): take the first
       function from the iterator instead — claimed: justinjohn0306, branch
@@ -1919,8 +1951,12 @@ Owner: open · Status: in progress
 - [x] Windows: setup and doctor take the user profile (USERPROFILE) for home, as the apps do,
       not HOME, which MSYS2 and Cygwin shells point at their own folder.
       — claimed: Plastic-time, branch bugfix/r2.2-windows-home-is-the-user-profile
-- [ ] CI runs the tests on Ubuntu only, so `cfg(windows)` tests (search paths, consoles, Job
-      Objects) are checked only on contributors' machines: run them on a Windows runner too
+- [x] Run the locked `craft-anything-platform` suite on Windows Server 2022 through the
+      shared CI gate. PRs select Windows for platform/build changes;
+      pushes to main and manual runs include it. [Upstream shared-gate result](https://github.com/storytold/craft-anything/actions/runs/47176957550/job/144505634259).
+      The shared selector also supports `full-ci` once a maintainer adds that label here.
+      This covers the platform package, not the full Windows workspace or desktop UI.
+      — claimed: Afloat16, branch test/r2.2-windows-platform-ci
 - [x] "Claude Code on <ssh host>" is offered for any SSH host, whether or not it has Claude Code
       (#62). Done: the suggestions stay, but adding one in Settings → AI or the CLI runs
       `ssh <host> -- <program> --version` with the program named by the suggestion or the one the
@@ -1973,11 +2009,13 @@ Owner: open · Status: in progress
       shows how; find where the app lives on macOS and Linux
 - [x] Apply repeated client selections and aliases once, preserving their first selection order.
       — claimed: Plastic-time, branch rrfz/bugfix-r2.2-deduplicate-clients
-- [ ] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
+- [x] `setup` writes the plain `mcp` command, so it drops an `--all-tools` an entry already has, and
       `doctor` then calls that entry "a different copy or shape of the command" and suggests the very
       command that breaks it. The installed skill now warns against running `setup` on such an entry;
-      `doctor` and `setup` should keep the person's extra arguments instead
+      `doctor` and `setup` should keep the person's extra arguments instead. Done: both keep what
+      follows `mcp`, `--restricted` included, for every app; the skill's warning is gone
       — claimed: 18923837179wjt-dot, branch fix/setup-skill-warns-before-setup-drops-all-tools
+      — claimed: haranishi, branch bugfix/r2.2-setup-keeps-arguments
 - [x] Windows: a `.cmd` that only runs one `.exe` by its full path (`"C:\…\codex.exe" %*`, written
       by hand or by another tool) was started through `cmd.exe`, which refuses an argument with a
       line break ("batch file arguments are invalid"), expands `%` and caps the line at 8191
@@ -2228,8 +2266,9 @@ Owner: open · Status: in progress
 Owner: maintainers · Status: in progress
 - [x] A remote (SSH) builder needs a craft-anything-cli that knows `--deep` and `--clean-room`.
       Every release from 0.1.0 declares both as global flags and applies them in `mcp`, and has
-      `mcp --all-tools`, the only flags a remote tool server gets; a test fails when `mcp_for`
-      gives it another. Claude Code and Codex builds over SSH now check the host has
+      `mcp --all-tools`, and since #833 the automation roots `.` (both flags are required), the only
+      flags a remote tool server gets; a test fails when `mcp_for` gives it another. A remote CLI
+      from before #833 refuses to start. Claude Code and Codex builds over SSH now check the host has
       `craft-anything-cli` before starting, as OpenCode's did — PR #1211; claimed: rmsff, branch
       test/r2.8-remote-cli-flags
 - [ ] A remote builder's `craft-anything-cli` should know `CRAFT_ANYTHING_AGENT` (#1022), which no
@@ -2680,8 +2719,10 @@ Gaps found while using the app for real projects.
 - [x] macOS: an Edit menu (Undo, Cut, Copy, Paste, Select All). The keys work in text boxes, but
       the system's Edit items need the text box to answer them, so they'd show greyed out today
       — claimed: rmsff, branch feature/r2.9-edit-menu; PR #2245
-- [ ] macOS: Edit → Paste picked with the mouse pastes text only; a copied picture still pastes
-      into the prompt box with Cmd+V
+- [x] A copied picture goes into the prompt box again with Ctrl+V (Cmd+V on a Mac): since egui 0.37
+      it comes as an event of its own, which nothing read. Paste in the right-click menu, and on
+      macOS Edit → Paste picked with the mouse, which pasted text only, now do the same (#847)
+      — claimed: haranishi, branch bugfix/847-paste-pictures-again
 - [x] The Advanced console's prompt box starts tall enough to read what's typed (#942)
       — claimed: justinjohn0306, branch bugfix/942-console-input-height
 - [x] A French README (`README.fr.md`) translated from `README.md` and linked from the language
@@ -3212,6 +3253,42 @@ branch and merged into that one after review and green checks.
 - [ ] Advanced mode: links from the builder's prose to the workbench item it is about; the
       outline of messages, filters and pinning
 
+### R2.15 The app's controls come from Craft UI
+Owner: maintainers · Status: blocked (R2.14 reaches `main` first)
+The desktop app builds every control with egui directly. From `craft-ui` (storytold/craft-libs)
+it uses only the fonts, though the pinned `rev` already carries the shared buttons, fields,
+menus, pickers, tabs, popovers and panels. The other Craft apps are moving to those controls
+(storytold/anicraft #1006), so that a fix to focus, contrast or a control's name for a screen
+reader reaches every app at once (AGENTS.md rule 9). This item ports `crates/ui-egui` after the
+redesign (R2.14) is on `main`. A line per PR; a PR that moves controls changes no behaviour
+(rule 8) and shows its renders in both themes, in Simple and Advanced mode, with the
+accessibility tree read before and after. Layout, windows, the feed and the workbench's drawn
+surfaces stay in the app, as do edits that depend on per-event focus.
+- [ ] Move every storytold/craft-libs crate to one newer `rev` that has the controls the port
+      needs, with the storytold/egui and storytold/winit `rev`s that match it, as its own PR
+      (rule 10)
+- [ ] Install the Craft UI runtime and map the app's theme tokens, sizes, fonts and the Reduce
+      motion setting onto it. Nothing looks different yet, and a test holds the mapping in
+      both themes
+- [ ] Buttons, icon buttons, checkboxes, choices and menu items
+- [ ] Single-line, multi-line and numeric fields, pickers and drop-down lists
+- [ ] Captions, labels, dividers, notices and tooltips
+- [ ] Tabs, popovers, dialogs, the command palette and Settings
+- [ ] The sidebar and the side panel on Craft UI's panels, or a written reason they stay the
+      app's own
+- [ ] The conversation is a virtualised list, as a recycler view is: a frame lays out and paints
+      only the messages in and near view, whatever the conversation's length, also with the
+      keyboard in it, text selected, a width change or an accessibility client attached (on
+      Windows any program's first question about the window turns that on for good). It sits on
+      Craft UI's collection contract, whose list is virtualised, extended there for rows of
+      different heights, a held place while heights are measured, and jumps to a row; a test
+      counts the rows laid out with 40 and with 4,000 messages
+- [ ] What the redesign built that Craft UI lacks (the scroll bar with its rail, the selection
+      column, the "needs you" region, the one motion helper) is offered to storytold/craft-libs,
+      each as its own PR there, instead of staying an app copy
+- [ ] A check that fails when non-test code in `crates/ui-egui` calls an egui control that
+      Craft UI replaces, with a short list of the allowed exceptions
+
 ## M3 Engine depth
 
 An open lane: anyone may take these at any time.
@@ -3314,6 +3391,11 @@ Owner: open · Status: in progress
 - [x] AArch64 memory operands with an extended index (`ldr w0, [x1, w2, sxtw #2]`) drop the extension:
       the index reads as the plain register, so a sign-extended index looks unsigned in pseudo-C
       — claimed: Jensen-Yao, branch bugfix/r3.11-a64-memory-index-extensions
+- [x] In pseudo-C of arm64 code, keep the operands that were dropped: the term of `madd` and `msub`
+      and the minus of `mneg`, the step of a pointer an access moves (a loop over `*p++` never
+      ended; moves of the stack pointer stay hidden), and the address of a global that is not a
+      string. A page address is shown when a statement uses its register.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-pseudo-dropped-operands
 - [x] Preserve AArch64 exclusive-memory status results and paired load definitions without presenting them as unconditional stores.
       — claimed: Afloat16, branch bugfix/r3.11-a64-exclusive-value-flow-20261110
 - [x] Keep the first 100000 byte-search matches in file-offset order across hex, UTF-8 and UTF-16LE queries, including capped pages.
@@ -3390,26 +3472,56 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.11-overran-function-xrefs
 - [x] Resolve known library argument counts across ELF symbol-version (`@GLIBC_…`, `@@GLIBC_…`) and Darwin symbol-variant (`$UNIX2003`, `$INODE64`) suffixes when lifting imported calls to pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-disasm-versioned-import-arity
+- [x] A call that sends an Objective-C message names the message, also in a stripped program.
+      Current linkers send each message through a small function in `__objc_stubs`, and calls to
+      those led to nameless functions. The selector is read from the code and its slot, for arm64,
+      arm64e and x86-64, and its text shows the stub as its use. A stub that does anything else gets
+      no name, and the analysis says so. A jump to the stub of any import counts as a call to it.
+      — claimed: haranishi, branch bugfix/r3.11-objc-message-stubs
 - [x] Record full register-list and base-pointer read/write effects for ARM32 and Thumb `pop`, `push`,
       `ldm`, and `stm` instructions (including writeback bases).
       — claimed: Plastic-time, branch bugfix/r3.11-a32-reglist-reads-writes
+- [x] Print where 32-bit ARM branches go, and show the instructions after a Thumb `it` with their
+      condition, so a conditional return no longer ends the function. Memory operands with an index,
+      a shift or write-back name every register they read and change, and pseudo-C does not show a
+      comparison that may have been skipped as the condition of a branch.
+      — claimed: haranishi, branch bugfix/r3.11-arm32-conditions-and-branch-targets
 - [x] Select Thumb (`Mode::T32`) for entryless ARM shared libraries when executable symbols, exports,
       or function starts predominantly carry the Thumb bit (`addr | 1`), and normalize Thumb code
       addresses across `noreturn` symbols, exports, stripped entry points, code pointers, and data
       pointer scans without cross-matching odd byte offsets on byte-addressed ISAs.
       — claimed: Plastic-time, branch bugfix/r3.11-thumb-symbol-and-pointer-targets
+- [x] A plain number, or the base of a switch's jump table, that happened to be an address in the
+      code became a function that does not exist, and cut the real one around it short. In an image
+      that can be moved a number is now only a number, a switch keeps its table and its cases, and
+      where a Mach-O file lists its functions no others are made up next to them.
+      — claimed: haranishi, branch bugfix/r3.11-no-functions-from-constants
 - [x] Record `Align(PC, 4) + disp` data/import references on ARM32 and Thumb `[pc, #off]` literal loads, populate `Flow::IndirectJump { slot }` on `ldr pc, [pc, #off]` GOT/IAT thunks, and keep 32-bit dereference widths in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-arm-pc-literal-refs
+- [x] A program's own function called `err`, `exit` or like another C function that never returns
+      ended every function that calls it at the call. The name now counts only when the function's
+      own body has no way back to its caller.
+      — claimed: haranishi, branch bugfix/r3.11-own-function-named-err
 - [x] Invalidate pending pseudo-C call, tail-call, and Win64 stack-argument expressions whenever any source register they read is overwritten before the call.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-arg-deps
 - [x] Keep assignments to indirect-call target, memory-base, and pointer-authentication modifier registers out of folded callee argument lists in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-indirect-call-target
+- [x] Read the `switch` of a 64-bit Windows program built with Visual C++: its table counts from the
+      image base, often behind a table of bytes, and the function ended at the jump. Its cases, with
+      their calls and texts, belong to it now. A table whose length no check in sight gives is read
+      as far as its entries lead to code, without those outside of the function.
+      — claimed: haranishi, branch bugfix/r3.11-visual-cpp-switches
 - [x] Pass an argument register used as a memory-indirect call's base as the call's argument, keep the static address of A32 PC-relative stores, and give import tail calls through `ldr pc`/`jmp [slot]` their register arguments and a `Pseudo.calls` entry.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-args
 - [x] Keep a memory-indirect call's base argument after an earlier read of it, keep argument loads before stores that may overwrite what they read, stop recording a store's source register as an assignment in pseudo-C, and record A32 `STRB`/`STRH`/`STRD` source registers as read (#2114 follow-up, #2119).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-call-arg-followups
 - [x] In pseudo-C, keep argument loads before writes that may change them when the width is unknown, the frame slot is indexed, the segments differ, the instruction is not modelled or the load reads a literal, and stop a Win64 outgoing stack argument folding after a write to its slot (#2119 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-memory-write-overlap
+- [x] The pseudo-C of x86 code built without frame pointers shows what is written to `rbp`, and
+      memory reached through it as memory, not as a local variable. Those writes had no line at all
+      while later lines used the register. The value-flow tool follows `rbp` in the same functions;
+      a function with a frame pointer reads as before
+      — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-rbp-as-a-variable
 - [x] Preserve argument loads across implicit and multi-register writes, and limit fixed-width Win64 slot invalidation to overlapping offsets (#2124 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-write-footprints
 - [x] `native_source_folder_write` uses the built-in decompiler only: use Ghidra in Deep mode when
@@ -3420,6 +3532,11 @@ Owner: open · Status: in progress
 - [x] Lift AArch64 `cmn` (`adds xzr/wzr, …`) branch conditions as `(a + b) <op> 0` and omit
       discarded `xzr`/`wzr` assignments in pseudo-C.
       — claimed: Plastic-time, branch bugfix/r3.11-a64-cmn-zero-destination
+- [x] In pseudo-C, name floating-point and SIMD registers of arm64 code instead of printing 0: `str
+      d0, [x0]` reads `*(double*)(x0) = d0;`, and a branch after `fcmp` compares the two registers,
+      also when one is not a number. Vectors, conversions and other operands without a C form,
+      shifted registers of 32-bit ARM included, are shown as the instruction.
+      — claimed: haranishi, branch bugfix/r3.11-arm64-pseudo-floating-point
 - [x] Keep stand-in response samples distinct when headers, content types or body-availability metadata differ.
       Compare header names without case and ignore ordering between different names, preserving each name's value order.
       At the sample cap, a usable answer can replace an unavailable 304 for the same path, query and request key;
@@ -3461,6 +3578,11 @@ Owner: open · Status: in progress
 - [x] Fold an AArch64 MOVZ/MOVK sequence into one constant in pseudo-C: `mov w9, #0x2493` then
       `movk w9, #0x9249, lsl #16` reads as two statements, not `w9 = 0x92492493;`
       — claimed: Jensen-Yao, branch bugfix/r3.11-a64-movz-movk-constants
+- [x] The pseudo-C of x86 code shows when a conditional move happens, as in
+      `if (edi > esi) eax = edi;`. It used to read as a plain assignment, so `a > b ? a : b` always
+      gave `a`. When the comparison no longer holds at the move, the line names the instruction that
+      set the flags. The value-flow tool keeps the value a 64-bit move may leave in place
+      — claimed: haranishi, branch bugfix/r3.11-x86-pseudo-conditional-moves
 - [x] Slice interior string literal references in pseudo-C by encoded byte offset for UTF-8 and UTF-16LE strings, rejecting misaligned interior addresses instead of skipping characters by byte count.
       — claimed: Plastic-time, branch bugfix/r3.11-pseudo-string-slice-offsets
 - [x] Decode eBPF/sBPF `ja32` (`0x06`, RFC 9669 §4.3) as an unconditional jump using its 32-bit `imm` slot offset (`Flow::Jump`) and reject undefined `BPF_X` jump/exit encodings (`0x0d`, `0x0e`, and `V1` `0x9d`) as `Flow::Unknown` while keeping Solana `V2` `return` (`0x9d`).
@@ -3559,6 +3681,13 @@ Owner: open · Status: in progress
       cases are tested (the unreadable file through `walk_testing::close`, now also for a file; run
       on macOS only, the Windows path is untried)
       — claimed: mansur-akhmadi, branch bugfix/r3.11-reconstruction-check-cut-coverage
+- [x] Files that could not be read were left out without a word: a wrong path in `source_paths` of
+      `js_app_map`, with an answer said to be complete, the source map beside a script, a file
+      missing beside an ASAR, a locked file in `app_source_import`, in the source folder of
+      `js_source_bundle_compare` and beside an ASAR in `core_archive_show`. A path that was given
+      is now an error, as the path of the app itself is; the others are named with the reason, and
+      an app map or a comparison without them is partial
+      — claimed: haranishi, branch bugfix/r3.11-name-files-that-cannot-be-read
 - [x] `managed_reconstruction_check` caps actual source reads with the regular-file reader: a
       single file gets 64 MiB, and each directory file gets only the remaining aggregate budget,
       even if it grows after inventory or during the read. A size refusal stops reading and keeps
@@ -3574,6 +3703,13 @@ Owner: open · Status: in progress
 - [x] `core_archives_compare` reports `rows_capped` and a partial-coverage limitation when the
       added, removed, changed or moved lists are cut at `max_rows`, while its counts stay complete.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.11-archive-compare-rows
+- [x] An archive that could not be read (half a download, a damaged directory) was listed by
+      `core_archive_show` as one that holds 0 files, with complete coverage; `core_archives_compare`
+      counted all its files as removed, or two such archives as identical, and the app graphs said
+      it was no app. The listing now says why it could not be read, the others stop with that
+      reason, and a broken archive inside another one or in a folder is named. A list cut short by a
+      limit has partial coverage, too
+      — claimed: haranishi, branch bugfix/r3.11-archives-that-cannot-be-read
 - [x] `core_archive_show` on a folder added every folder and link before any file, so when
       `max_entries` cut the list, folders pushed files out: a folder with 5 files and 2,001
       subfolders read "0 files in 100 entries". Folders, links and files are now one list in path
@@ -3621,6 +3757,8 @@ Owner: open · Status: in progress
 - [x] Keep quoted Flutter marker strings as weak hints without identifying an unrelated native
       program as Flutter or directing the reader to its supposed Dart code (#2738).
       — claimed: Afloat16, branch bugfix/r3.12-flutter-marker-triage
+- [x] Mark capped native-layout sources as partial and preserve source limits and coverage when browsing saved or inline evidence, without changing retained-page cursors (#2740).
+      — claimed: Afloat16, branch bugfix/r3.12-native-layout-evidence-caps
 - [x] Look up demangled names once per native function search instead of rescanning the symbol
       inventory for every function, preserving the first alias, user names and returned evidence (#2743).
       — claimed: Afloat16, branch bugfix/r3.12-native-search-symbol-lookup
@@ -3708,6 +3846,11 @@ Owner: open · Status: in progress
       limitation says a list was cut; resolve every retained import, report facts truncation, and
       make `js_app_map` coverage partial.
       — claimed: AlexJoaquimPereira, branch bugfix/r3.12-import-facts-truncation
+- [x] `js_app_map` with `include_node_modules` maps the code of the dependencies: their modules,
+      imports, source maps and what the code uses. The app's own files are read and mapped first, so
+      a limit leaves out the dependencies. A package that is only a link to a folder that is not
+      read, as pnpm leaves them, is named and makes the map partial.
+      — claimed: haranishi, branch bugfix/r3.12-code-under-node-modules
 - [x] Exclude `.d.mts` and `.d.cts` declaration files from `js_app` script modules and import resolution, and resolve TypeScript `.js`/`.mjs`/`.cjs`/`.jsx` → `.ts`/`.tsx`/`.mts`/`.cts` source specifiers, `.mts`/`.cts` modules, directory `index` files, and Electron preload paths in unbuilt TypeScript trees.
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-typescript-resolution
 - [x] #2097 follow-up: in `js_app`, check exact (and ambiguous) tails before TypeScript source
@@ -3717,6 +3860,10 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-tail-order-and-html-refs
 - [x] Treat any URL scheme of two or more characters (`data:`, `blob:`; one letter before `:` is read as a Windows drive) in `js_app` HTML refs and remote window loads as external, read HTML `src`/`href` without surrounding spaces, normalise exact tails before lookup, keep files in a `node_modules` directory segment out of tail matches, and look tails up in one index per analysis instead of scanning the inventory per reference (#2113).
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-tail-resolution
+- [x] List the routes of a web server made or imported in the same file (`const app = express()`,
+      `express.Router()`, `require('fastify')()`), whatever the variable is called for a known
+      package.
+      — claimed: haranishi, branch bugfix/r3.12-routes-of-express-servers
 - [x] Read `file://localhost/` window loads as `file:///`, and treat a final `.` or `..` segment as a folder for `resolve_path` callers and HTML modulepreload references (#2113 follow-up).
       — claimed: Plastic-time, branch bugfix/r3.12-js-app-file-localhost-dot-folders
 - [x] Preserve webpack factory parameter names when direct eval can read them.
@@ -4116,6 +4263,12 @@ Owner: open · Status: in progress
       — claimed: Plastic-time, branch bugfix/r3.12-macho-complete-command-paths
 - [x] Keep Mach-O load-command facts within their command.
       — claimed: Afloat16, branch bugfix/r3.12-macho-load-command-framing-20261105
+- [x] `apple_dylibs_resolve` no longer calls a library missing that the loader may find outside the
+      bundle. One left to a run path in a system folder, such as `/usr/lib/swift`, is a system
+      library, and one in any other outside folder is undetermined: those folders are not opened, so
+      the answer is the same on every computer. A framework reached through its links looks for its
+      own libraries next to the real file and is loaded once.
+      — claimed: haranishi, branch bugfix/r3.12-dylib-lookup-outside-the-bundle
 - [x] Resolve Mach-O UNIXTHREAD entry points from a complete state record for the image CPU, including later state records.
       — claimed: Afloat16, branch bugfix/r3.12-macho-thread-state-20261109
 - [x] A Mach-O library with more than one option, or a delayed one, is no longer a plain `load`. The
@@ -4136,15 +4289,31 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-objc-nonlazy-identity-20261111
 - [x] Require complete Objective-C method record strides before reading absolute or relative method fields.
       — claimed: Afloat16, branch bugfix/r3.12-objc-method-record-stride-20261109
+- [x] The list of Swift types has all of them. A type that shares a word with its module, a type
+      inside another one or inside an extension, and in a stripped program almost every type was
+      missing, because only the start of the symbol names was read. The types are now read from the
+      records that a Swift program keeps for them, and a symbol about a type is named by the Swift
+      name decoder. The list of Swift protocols is read the same way.
+      — claimed: haranishi, branch bugfix/r3.12-swift-type-list
 - [x] Keep Mach-O function starts within their declared payload.
       — claimed: Afloat16, branch bugfix/r3.12-macho-function-starts-payload-boundary-20261105
 - [x] Apply one indirect-import budget across all Mach-O sections and report when repeated table references exhaust it.
       — claimed: Afloat16, branch bugfix/r3.12-macho-indirect-global-budget-20261109
+- [x] One symbol that a Mach-O file looks up while it runs (`-undefined dynamic_lookup`, or in the
+      program that loads a plug-in) emptied its whole list of imports, and the answer still said it
+      was complete. Every undefined symbol is listed now, with its library where the file names one,
+      and a symbol whose own name cannot be read is counted in a note
+      — claimed: haranishi, branch bugfix/r3.12-macho-imports-looked-up-at-run-time
 - [x] A Mach-O executable's entry point comes from the segment whose file bytes hold its
       `LC_MAIN` offset. A segment with no file bytes, such as a `__DATA` that holds only
       zero-fill sections, records file offset 0 like `__TEXT`, and the entry was placed in that
       segment instead of in `__TEXT` (`/bin/cat` reads 0x100008588 for 0x100000588).
       — claimed: Chr0mium24, branch bugfix/r3.12-macho-entry-zero-fill
+- [x] What a Mach-O file exports is read from its export trie, as the loader does, so the list is
+      whole after the symbol table was trimmed (`strip -T`). A name that leads to another library
+      says which one instead of showing a made-up address. A damaged trie gives the names that could
+      be read, with a note; files without one still use the symbol table
+      — claimed: haranishi, branch bugfix/r3.12-macho-exports-from-the-trie
 - [x] Name DriverKit and visionOS simulator Mach-O binaries in the binary view: its platform table
       stopped at 9 and 11, so a `.dext` read "unknown" while the dependency view said "driverkit".
       — claimed: Chr0mium24, branch bugfix/r3.12-macho-platform-names
@@ -4229,6 +4398,10 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-prop-wrapper
 - [x] Require a complete Cargo package version before a registry or vendor path becomes Rust dependency evidence.
       — claimed: Afloat16, branch bugfix/r3.12-rust-dependency-versions
+- [x] The crate list of a Rust binary (`native_rust_binary_show`, `symbols.crates`) holds crates
+      only. A method on a type without a crate gave rows such as `u8 as t` and `char>`: `<u8 as
+      t::Go>::go` counts for `t` now, the crate with the `impl`.
+      — claimed: haranishi, branch bugfix/r3.12-rust-crates-of-impls
 - [x] Swift symbols name the right generic parameter in an associated type. `Qy` numbers its
       parameter the way `q` does (`Qy_` is the second parameter `B`, `Qy0_` the third), but the
       demangler read `Qy_` as `A`, so `Swift.Zip2Sequence.Iterator.next()` returned
@@ -4267,6 +4440,11 @@ Owner: open · Status: in progress
       — claimed: Chr0mium24, branch bugfix/r3.12-swift-demangle-witness-accessors
 - [x] Apply the extracted-string limit in file-offset order across UTF-16LE and narrow strings, so an early wide string is not hidden by later ASCII.
       — claimed: Afloat16, branch bugfix/r3.12-earliest-extracted-strings
+- [x] List UTF-16LE texts that go beyond plain English letters. One in Japanese, Chinese, Korean,
+      Russian, Greek or Arabic was missing from a program's strings, and one with an accent, a
+      typographic quote or "…" was cut there. Such a text is now listed whole when it stands between
+      two zero units, is in one writing system and does not look like a table of numbers.
+      — claimed: haranishi, branch bugfix/r3.12-utf16-text-beyond-ascii
 - [x] Keep quoted greater-than signs inside XML plist attributes instead of ending the tag early.
       — claimed: Plastic-time, branch bugfix/r3.12-plist-quoted-tag-delimiters-1112
 - [x] Visit XML plist values only inside a complete, correctly encoded document.
@@ -4595,10 +4773,17 @@ Owner: open · Status: in progress
 - [x] Reject Java Long and Double constants without their reserved constant-pool slot, including the maximum u16 pool boundary.
       — claimed: Afloat16, branch bugfix/r3.12-java-wide-pool-slot-20261109
       Source `e0dbc3a5b60b`; [full Linux gate](https://github.com/Afloat16/craft-anything/actions/runs/42629757277) passed.
+- [x] `java_archive_show` counts the Java version of every class, not of the first 512, and says how
+      many it could not read. Only the first bytes of each class are unpacked for it.
+      — claimed: haranishi, branch bugfix/r3.12-java-versions-of-every-class
 - [x] Borrow Java attribute names from the constant pool so repeated references cannot multiply temporary parser memory.
       — claimed: Afloat16, branch bugfix/r3.12-java-attribute-name-borrowing-20261110
 - [x] Unfold JAR manifest attributes as bytes before UTF-8 decoding, preserve value whitespace, and recognize every specified line ending so entry digests use the original filenames.
       — claimed: Afloat16, branch bugfix/r3.12-jar-attribute-bytes-20261110
+- [x] `java_archive_show` and the search for a runnable JAR read a manifest the way the signature
+      check does. A long `Class-Path` cut after a space lost that space and joined two JAR names, a
+      letter cut in two was damaged, and `main-class` was not seen as the main class.
+      — claimed: haranishi, branch bugfix/r3.12-java-manifest-wrapped-lines
 - [x] Merge digest attributes across repeated JAR manifest sections for the same entry, honoring later attribute values while retaining absent earlier values and checking each file once.
       — claimed: Afloat16, branch bugfix/r3.12-jar-repeated-entry-sections-20261110
 - [x] Connect class literals, method types, method handles and dynamic bootstrap arguments to their actual load or call instruction, with a shared linkage-work limit.
@@ -4646,6 +4831,11 @@ Owner: open · Status: in progress
       — claimed: Afloat16, branch bugfix/r3.12-nib-utf16-detection-20261111
 - [x] Distinguish the keyed archive's null sentinel at object zero from ordinary stored strings containing the same text.
       — claimed: Afloat16, branch bugfix/r3.12-keyed-archive-null-string-20261110
+- [x] `apple_archive_decode` no longer drops parts of an archive. An ordered set lists its items, a
+      number or a boolean given to the archiver itself (`encodeInteger:forKey:`) is among the `$top`
+      entries and can be read as the root, and dictionary keys that read the same, such as 1 and
+      "1", are all there.
+      — claimed: haranishi, branch bugfix/r3.12-keyed-archive-dropped-values
 - [x] Resolve UID-referenced `NS.bytes` string payloads within the retained-byte budget and project integer `NSDate` `NS.time` values in keyed archives.
       — claimed: Plastic-time, branch bugfix/r3.12-keyed-archive-nsbytes-nsdate
 - [x] Reject NIB variable-length integers whose tenth byte exceeds the unsigned 64-bit range, instead of letting truncated high bits become an unrelated length or index.
@@ -4814,6 +5004,10 @@ Owner: open · Status: in progress
       and record `strings`, `ipc`, `exposed`, and literal `endpoints` in `truncated` when capped in
       JavaScript lexer fallback facts.
       — claimed: Plastic-time, branch bugfix/r3.12-js-fallback-caps-and-truncation
+- [x] An application graph counts the rows that its lists of endpoints, routes, API operations,
+      storage uses and effects leave out past 10,000 each, reports them as `list_cap`, and
+      `js_app_map` is partial then.
+      — claimed: haranishi, branch bugfix/r3.12-app-graph-lists-cut
 - [x] Update or invalidate tracked JavaScript constants and module aliases on reassignment,
       compound/update operations, destructuring or loop bindings, and conditional or loop writes
       so later calls do not report stale literal endpoints or module calls.
